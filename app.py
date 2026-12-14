@@ -315,6 +315,46 @@ async def poll_new():
         await asyncio.sleep(POLL_EVERY)
 
 
+def key_kind():
+    k = SUPABASE_KEY
+    if k.startswith("sb_secret_"):
+        return "secret (to‘g‘ri)"
+    if k.startswith("sb_publishable_"):
+        return "publishable (NOTO‘G‘RI, secret kerak)"
+    if k.startswith("eyJ"):
+        try:
+            part = k.split(".")[1]
+            part += "=" * (-len(part) % 4)
+            return "JWT, role=" + str(json.loads(base64.urlsafe_b64decode(part)).get("role", "?"))
+        except Exception:
+            return "JWT (o‘qib bo‘lmadi)"
+    return "noma’lum"
+
+
+async def diagnose(chat_ids):
+    """Adminga bot holatini yuboradi: kalit turi, bazadan ko'rinayotgan qatorlar, yuborilmaganlar."""
+    kind = key_kind()
+    lines = ["🔧 <b>Diagnostika</b>", f"Kalit turi: <b>{h(kind)}</b>"]
+    try:
+        rows = await sb("GET", "murojaatlar", params={
+            "select": "id,notified", "order": "id.desc", "limit": "50"})
+        pending = [r["id"] for r in rows if not r.get("notified")]
+        lines.append(f"Bazadan ko‘rinayotgan murojaatlar: <b>{len(rows)}</b>")
+        lines.append("Yuborilmagan (notified=false): <b>"
+                     + (", ".join(f"M-{i}" for i in pending) if pending else "yo‘q") + "</b>")
+        if rows:
+            lines.append("Oxirgilar: " + ", ".join(
+                f"M-{r['id']} {'✅' if r.get('notified') else '⏳'}" for r in rows[:5]))
+        else:
+            lines.append("⚠️ 0 ta qator ko‘rinyapti. Agar bazada murojaat bor bo‘lsa, "
+                         "SUPABASE_SERVICE_KEY ga service_role (secret) kalit qo‘ying.")
+    except Exception as e:
+        lines.append("❌ Bazaga so‘rov xato: " + h(str(e)[:300]))
+    text = "\n".join(lines)
+    for c in chat_ids:
+        await send(c, text)
+
+
 # =====================================================================
 # 5. BOT: MATNLAR, TUGMALAR
 # =====================================================================
@@ -507,7 +547,9 @@ async def on_message(m):
                        else "Murojaat topilmadi.")
             return
 
-    if text.startswith("/admin") and admin:
+    if text.startswith("/diag") and admin:
+        await diagnose([chat_id])
+    elif text.startswith("/admin") and admin:
         await send(chat_id, "🛠 <b>Admin panel</b>", panel_kb())
     elif text.startswith("/site"):
         await send(chat_id, f"🌐 Murojaat yuborish uchun saytga o'ting:\n{SITE_URL}", main_kb(admin))
@@ -578,9 +620,10 @@ async def lifespan(app):
         log.exception("Bot sozlashda xato")
     log.info("Tayyor. Adminlar: %s", sorted(ADMIN_IDS))
     poller = asyncio.create_task(poll_new())
+    diag = asyncio.create_task(diagnose(ADMIN_IDS))
     yield
     poller.cancel()
-    await asyncio.gather(poller, return_exceptions=True)
+    await asyncio.gather(poller, diag, return_exceptions=True)
     await http.aclose()
 
 
