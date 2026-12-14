@@ -211,7 +211,7 @@ async def api_submit(body, uid, request, bg):
         "complaint_history": [{"status": "Yangi", "at": ts()}],
     })
     rec = res[0]
-    bg.add_task(notify_new, rec)
+    bg.add_task(notify_if_new, rec)
     return {"ok": True, "id": rec["id"]}
 
 
@@ -274,6 +274,45 @@ async def notify_new(rec):
             await tg_photo(admin_id, photo, f"M-{rec['id']} rasmi")
 
     await asyncio.gather(*(one(a) for a in ADMIN_IDS), return_exceptions=True)
+
+
+POLL_EVERY = 10  # soniya
+
+
+async def claim(mid):
+    """Murojaatni 'yuborildi' deb belgilaydi. Faqat birinchi chaqirgan True oladi (dublikat bo'lmaydi)."""
+    try:
+        rows = await sb("PATCH", "murojaatlar",
+                        params={"id": f"eq.{mid}", "notified": "eq.false", "select": "id"},
+                        body={"notified": True}, prefer="return=representation")
+        return bool(rows)
+    except Exception as e:
+        log.warning("claim xato (notified ustuni yo'qmi?): %s", e)
+        return True  # ustun bo'lmasa eski usulda ishlayveradi
+
+
+async def notify_if_new(rec):
+    if await claim(rec["id"]):
+        await notify_new(rec)
+
+
+async def poll_new():
+    """Bazaga sayt to'g'ridan-to'g'ri yozgan yoki /api xabari yetib bormagan murojaatlarni topib yuboradi."""
+    warned = False
+    while True:
+        try:
+            rows = await sb("GET", "murojaatlar", params={
+                "notified": "eq.false", "select": CARD_COLS, "order": "id.asc", "limit": "20"})
+            warned = False
+            for r in rows:
+                if await claim(r["id"]):
+                    log.info("Yangi murojaat topildi: M-%s", r["id"])
+                    await notify_new(r)
+        except Exception as e:
+            if not warned:
+                log.warning("Yangi murojaatlarni tekshirishda xato (SQL bajarilganmi?): %s", e)
+                warned = True
+        await asyncio.sleep(POLL_EVERY)
 
 
 # =====================================================================
@@ -538,7 +577,10 @@ async def lifespan(app):
     except Exception:
         log.exception("Bot sozlashda xato")
     log.info("Tayyor. Adminlar: %s", sorted(ADMIN_IDS))
+    poller = asyncio.create_task(poll_new())
     yield
+    poller.cancel()
+    await asyncio.gather(poller, return_exceptions=True)
     await http.aclose()
 
 
